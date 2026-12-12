@@ -1,179 +1,224 @@
 import Foundation
 import Observation
 
-/// Stage machine driving the launcher. All transitions are synchronous and
-/// in-memory; Bear work happens behind them via CaptureRouter (optimistic).
+/// Stage machine driving the capture launcher. All transitions are synchronous
+/// and in-memory; network and script work happens behind them via CaptureRouter.
 @MainActor
 @Observable
 final class LauncherModel {
-    enum Mode { case capture, triage }
-
     enum Stage: Equatable {
-        case source       // triage only: pick the Inbox or a list to process
-        case loading      // triage only: reading the source note (a few ms)
-        case compose      // editing the thought (prefilled in triage)
+        case compose      // typing the thought or pasting a URL
         case route        // destination picker below the dimmed text
-        case done         // triage only: "inbox clear" flash
     }
 
-    let mode: Mode
     private let store: DestinationStore
     private let router: CaptureRouter
-    private let bear: BearCLI
     /// Hides the panel. The model decides when; the delegate does the hiding.
     private let onFinish: () -> Void
 
-    private(set) var stage: Stage
+    private(set) var stage: Stage = .compose
     var composeText: String = ""
+    var snippetKind: SnippetKind = .thought
     var query: String = "" {
-        didSet { if query != oldValue { refilter() } }
+        didSet {
+            if query != oldValue {
+                hint = nil
+                refilter()
+            }
+        }
     }
+
+    /// Multi-picked Second Brain destinations queued with Tab before pressing Enter.
+    private(set) var selectedDestinations: [Destination] = []
     private(set) var selectionIndex = 0
     private(set) var ranked: [RankedDestination] = []
     private(set) var lastFilterMS: Double = 0
     private(set) var hint: String?
 
-    // Triage session (immutable snapshot).
-    /// The note being processed: the Inbox or a `#list` note.
-    private(set) var source: Destination = .inbox
-    private(set) var entries: [TriageEntry] = []
-    private(set) var currentIndex = 0
-
     init(
-        mode: Mode,
         store: DestinationStore,
         router: CaptureRouter,
-        bear: BearCLI,
         onFinish: @escaping () -> Void
     ) {
-        self.mode = mode
         self.store = store
         self.router = router
-        self.bear = bear
         self.onFinish = onFinish
-        self.stage = mode == .capture ? .compose : .source
-        if mode == .triage { refilter() }
+    }
+
+    // MARK: - Enabled provider state
+
+    var secondBrainEnabled: Bool { ProviderID.secondBrain.isEnabled }
+    var marginaliaEnabled: Bool { ProviderID.marginalia.isEnabled }
+    var bearEnabled: Bool { ProviderID.bear.isEnabled }
+    var hasEnabledDestinations: Bool { store.hasEnabledProvider }
+
+    /// Pinned Inbox row when an Inbox-capable provider is enabled.
+    var pinnedInbox: Destination? {
+        if secondBrainEnabled {
+            return Destination(provider: .secondBrain, ref: nil, title: "Inbox", kind: .inbox)
+        }
+        if bearEnabled {
+            return Destination(provider: .bear, ref: nil, title: "Inbox", kind: .inbox)
+        }
+        return nil
     }
 
     // MARK: - Derived display state
 
-    var counterText: String? {
-        guard mode == .triage, !entries.isEmpty, currentIndex < entries.count else { return nil }
-        return "\(currentIndex + 1)/\(entries.count)"
+    var containsURL: Bool {
+        marginaliaEnabled && MarginaliaProvider.extractURLAndNote(from: composeText) != nil
     }
 
-    var bannerText: String {
-        composeText.isEmpty ? "(empty)" : composeText
+    var selectedIDs: Set<String> {
+        Set(selectedDestinations.map(\.id))
     }
 
     var composePlaceholder: String {
-        mode == .capture ? "Capture a thought…" : "(empty)"
+        marginaliaEnabled ? "Capture a thought or URL…" : "Capture a thought…"
     }
 
     var queryPlaceholder: String {
-        switch (mode, stage) {
-        case (.capture, _): return "route to…  enter → inbox"
-        case (.triage, .source): return "process…  enter → inbox"
-        case (.triage, _): return "route to…  enter → keep in \(source.title)"
+        if !hasEnabledDestinations {
+            return "no destinations enabled"
         }
+        if !selectedDestinations.isEmpty {
+            return "add label…"
+        }
+        if pinnedInbox != nil {
+            return containsURL
+                ? "route to…  enter → inbox  or pick Marginalia"
+                : "route to…  enter → inbox"
+        }
+        return "route to…"
     }
-
-    var doneText: String { "\(source.title.lowercased()) clear" }
 
     var hintText: String {
         if let hint { return hint }
-        switch (mode, stage) {
-        case (.capture, .route): return "↩ route · esc back"
-        case (.triage, .source): return "↩ process · esc exit"
-        case (.triage, .compose): return "↩ route · ⇥ skip · ⌘⌫ discard · esc exit"
-        case (.triage, .route): return "↩ file · ⇥ skip · ⌘⌫ discard · esc back"
-        default: return ""
+        if !hasEnabledDestinations {
+            return "open Settings (⌘,) from the menu bar to enable a destination · esc close"
         }
+        if !selectedDestinations.isEmpty {
+            return "↩ save (\(selectedDestinations.count)) · ⇥ toggle · ⌫ undo · ⌘T kind · esc back"
+        }
+        if secondBrainEnabled {
+            return "↩ route · ⇥ multi-pick · ⌘T kind · esc back"
+        }
+        return "↩ route · esc back"
     }
 
-    /// Empty-query default row. In triage, picking it keeps the item in its
-    /// source note and moves on.
-    private var pinnedDestination: Destination {
-        mode == .capture || stage == .source ? .inbox : source
-    }
+    var routeHasRows: Bool { !ranked.isEmpty }
 
-    // MARK: - Stage transitions
+    // MARK: - Stage transitions & actions
+
+    func cycleKind() {
+        guard secondBrainEnabled else { return }
+        snippetKind = snippetKind.next
+    }
 
     func submitCompose() {
         let trimmed = composeText.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch mode {
-        case .capture:
-            guard !trimmed.isEmpty else {
-                onFinish()
-                return
-            }
-        case .triage:
-            break // empty entries can still be routed/discarded
+        guard !trimmed.isEmpty else {
+            onFinish()
+            return
         }
-        beginRouting()
-    }
-
-    private func beginRouting() {
         query = ""
         hint = nil
         refilter()
         stage = .route
     }
 
-    func submitSource() {
-        guard selectionIndex < ranked.count else { return }
-        source = ranked[selectionIndex].destination
-        query = ""
+    /// Tab in the route picker toggles the highlighted Second Brain entity into
+    /// `selectedDestinations` so multiple people/projects/topics can be attached
+    /// to one snippet.
+    func toggleHighlightedSelection() {
+        guard stage == .route, secondBrainEnabled, selectionIndex < ranked.count else { return }
+        let dest = ranked[selectionIndex].destination
+
+        guard dest.provider == .secondBrain, dest.kind != .inbox else {
+            hint = "multi-pick is for Second Brain labels · ↩ to file to \(dest.title)"
+            return
+        }
+
+        if let existingIdx = selectedDestinations.firstIndex(where: { $0.id == dest.id }) {
+            selectedDestinations.remove(at: existingIdx)
+        } else {
+            selectedDestinations.append(dest)
+        }
         hint = nil
-        stage = .loading
-        loadTriageSession()
+        if !query.isEmpty {
+            query = ""
+        } else {
+            refilter()
+        }
+    }
+
+    /// Removes the last picked chip when Backspace is pressed on an empty query.
+    func popLastSelection() -> Bool {
+        guard stage == .route, query.isEmpty, !selectedDestinations.isEmpty else { return false }
+        selectedDestinations.removeLast()
+        hint = nil
+        refilter()
+        return true
+    }
+
+    func removeSelected(_ destination: Destination) {
+        selectedDestinations.removeAll { $0.id == destination.id }
+        hint = nil
+        refilter()
     }
 
     func submitRoute() {
-        guard selectionIndex < ranked.count else {
-            if mode == .triage { advance() }
+        let text = composeText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            onFinish()
             return
         }
-        let destination = ranked[selectionIndex].destination
-        let text = composeText.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        switch mode {
-        case .capture:
-            if destination.kind == .inbox {
-                router.captureToInbox(text: text)
-            } else {
-                router.file(text: text, to: destination)
+        // Multi-pick active: file all selected Second Brain entities together.
+        if !selectedDestinations.isEmpty {
+            var targets = selectedDestinations
+            let hasQuery = !query.trimmingCharacters(in: .whitespaces).isEmpty
+            if hasQuery, selectionIndex < ranked.count {
+                let candidate = ranked[selectionIndex].destination
+                if candidate.provider == .secondBrain,
+                   candidate.kind != .inbox,
+                   !targets.contains(where: { $0.id == candidate.id }) {
+                    targets.append(candidate)
+                }
             }
+            router.captureToSecondBrain(text: text, kind: snippetKind, destinations: targets)
             onFinish()
-        case .triage:
-            let entry = entries[currentIndex]
-            router.triageRoute(entry: entry, editedText: text, to: destination, from: source)
-            advance()
+            return
         }
-    }
 
-    /// Route stage with no rows at all (a query that matches nothing): Enter
-    /// skips in triage and does nothing in capture.
-    var routeHasRows: Bool { !ranked.isEmpty }
+        // Single-destination (or Inbox) capture.
+        guard selectionIndex < ranked.count else { return }
+        let destination = ranked[selectionIndex].destination
+
+        if destination.kind == .inbox {
+            switch destination.provider {
+            case .secondBrain:
+                router.captureToSecondBrain(text: text, kind: snippetKind, destinations: [])
+            case .bear:
+                router.captureToBearInbox(text: text)
+            default:
+                break
+            }
+        } else if destination.provider == .secondBrain {
+            router.captureToSecondBrain(text: text, kind: snippetKind, destinations: [destination])
+        } else {
+            router.file(text: text, to: destination)
+        }
+        onFinish()
+    }
 
     func escape() {
         switch stage {
         case .route:
             stage = .compose
-        case .source, .compose, .loading, .done:
+        case .compose:
             onFinish()
         }
-    }
-
-    func skip() {
-        guard mode == .triage else { return }
-        advance()
-    }
-
-    func discard() {
-        guard mode == .triage, currentIndex < entries.count else { return }
-        router.triageDiscard(entry: entries[currentIndex], from: source)
-        advance()
     }
 
     func moveSelection(_ delta: Int) {
@@ -183,71 +228,26 @@ final class LauncherModel {
 
     func refilter() {
         let start = CFAbsoluteTimeGetCurrent()
+        // When multi-pick chips are active, filter strictly to Second Brain labels
+        // and omit the pinned Inbox row so Enter cleanly saves the selected set.
+        let candidates: [IndexedDestination]
+        let pinned: Destination?
+        if selectedDestinations.isEmpty {
+            candidates = store.indexed
+            pinned = pinnedInbox
+        } else {
+            candidates = store.indexed.filter { $0.destination.provider == .secondBrain }
+            pinned = nil
+        }
+
         ranked = DestinationRanker.rank(
             indexed: candidates,
             query: query,
             usageIndex: store.usageIndex,
-            pinned: pinnedDestination
+            pinned: pinned,
+            preferWiki: selectedDestinations.isEmpty && containsURL
         )
         lastFilterMS = (CFAbsoluteTimeGetCurrent() - start) * 1000
         selectionIndex = 0
-    }
-
-    /// Picker rows below the pinned one. Choosing a source offers the lists;
-    /// routing a list's item leaves that list out, since its pinned row
-    /// already means "keep it there".
-    private var candidates: [IndexedDestination] {
-        switch (stage, source.kind) {
-        case (.source, _): store.indexed.filter { $0.destination.kind == .list }
-        case (_, .inbox): store.indexed
-        default: store.indexed.filter { $0.destination.id != source.id }
-        }
-    }
-
-    // MARK: - Triage session
-
-    private func loadTriageSession() {
-        let source = source
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let content = try await bear.readNote(id: CaptureRouter.noteId(of: source)).content
-                let parsed = source.kind == .inbox ? InboxParser.parse(content) : ListParser.parse(content)
-                self.entries = parsed
-                if parsed.isEmpty {
-                    // Back to the picker, so an empty Inbox never blocks the lists.
-                    self.hint = "\(source.title) is empty · pick another or esc"
-                    self.stage = .source
-                    self.refilter()
-                } else {
-                    self.currentIndex = 0
-                    self.composeText = parsed[0].body
-                    self.stage = .compose
-                }
-            } catch {
-                Notify.failure("Could not read \(source.title): \(error)")
-                self.onFinish()
-            }
-        }
-    }
-
-    private func advance() {
-        hint = nil
-        currentIndex += 1
-        guard currentIndex < entries.count else {
-            finishTriage()
-            return
-        }
-        composeText = entries[currentIndex].body
-        query = ""
-        stage = .compose
-    }
-
-    private func finishTriage() {
-        stage = .done
-        Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(500))
-            self?.onFinish()
-        }
     }
 }

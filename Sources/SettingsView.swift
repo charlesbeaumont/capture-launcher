@@ -1,23 +1,32 @@
+import AppKit
 import KeyboardShortcuts
 import SwiftUI
 
 struct SettingsView: View {
     let appDelegate: AppDelegate
 
-    @AppStorage(Theme.storageKey) private var themeName = Theme.ember.name
+    @AppStorage(Theme.storageKey) private var themeName = Theme.emberDark.name
     @AppStorage(Theme.followSystemKey) private var followsSystem = false
     @AppStorage(Theme.lightThemeKey) private var lightThemeName = Theme.emberLight.name
-    @AppStorage(Theme.darkThemeKey) private var darkThemeName = Theme.ember.name
-    @AppStorage(DailyCapture.templateKey) private var uriTemplate = DailyCapture.defaultTemplate
-    @AppStorage(BearCLI.pathKey) private var bearcliPath = BearCLI.defaultPath
-    @AppStorage(DestinationStore.inboxNoteIdKey) private var inboxNoteId = DestinationStore.defaultInboxNoteId
+    @AppStorage(Theme.darkThemeKey) private var darkThemeName = Theme.emberDark.name
 
-    @AppStorage(ProviderID.bear.enabledKey) private var bearEnabled = true
-    @AppStorage(ProviderID.fifteenFive.enabledKey) private var fifteenFiveEnabled = false
+    @State private var secondBrainEnabled = ProviderID.secondBrain.isEnabled
+    @AppStorage(SecondBrainProvider.baseURLKey) private var secondBrainURL = SecondBrainProvider.defaultBaseURL
+
+    @State private var marginaliaEnabled = ProviderID.marginalia.isEnabled
+    @AppStorage(MarginaliaProvider.repoPathKey) private var marginaliaPath = MarginaliaProvider.defaultRepoPath
+    @AppStorage(MarginaliaProvider.autoIngestKey) private var marginaliaAutoIngest = true
+
+    @State private var fifteenFiveEnabled = ProviderID.fifteenFive.isEnabled
     @AppStorage(FifteenFive.accountKey) private var fifteenFiveAccount = ""
     @State private var signingIn = false
     @State private var signInError: String?
     @State private var signIn = FifteenFiveSignIn()
+
+    @State private var bearEnabled = ProviderID.bear.isEnabled
+    @AppStorage(BearCLI.pathKey) private var bearcliPath = BearCLI.defaultPath
+    @AppStorage(DestinationStore.inboxNoteIdKey) private var inboxNoteId = DestinationStore.defaultInboxNoteId
+    @AppStorage(DailyCapture.templateKey) private var uriTemplate = DailyCapture.defaultTemplate
 
     @State private var launchAtLogin = LaunchAtLogin.isEnabled
     @State private var launchError: String?
@@ -46,59 +55,137 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Hotkeys") {
+            Section("Hotkey") {
                 KeyboardShortcuts.Recorder("Capture", name: .toggleLauncher)
-                KeyboardShortcuts.Recorder("Process inbox", name: .triageInbox)
             }
 
-            Section("Bear") {
-                Toggle("Notes as destinations", isOn: $bearEnabled)
-                    .onChange(of: bearEnabled) { appDelegate.refreshDestinations() }
-                status(.bear)
-                Button("Refresh now") { appDelegate.refreshDestinations() }
-                Text("Every note tagged `#project`, `#personal`, `#person`, `#list` or `#agenda`, by title. Captures land verbatim as `- **date time**: text`: newest first under `## Captures` for projects and people, at the bottom for lists, under `## Topics` for agendas. The Inbox row always files here.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("bearcli path", text: $bearcliPath)
-                    .font(.system(.caption, design: .monospaced))
-                TextField("Inbox note id", text: $inboxNoteId)
-                    .font(.system(.caption, design: .monospaced))
+            // MARK: - Destinations
+
+            Section("Second Brain") {
+                Toggle("Enable Second Brain", isOn: $secondBrainEnabled)
+                    .onChange(of: secondBrainEnabled) { _, enabled in
+                        ProviderID.secondBrain.setEnabled(enabled)
+                        appDelegate.refreshDestinations()
+                    }
+                if secondBrainEnabled {
+                    HStack {
+                        TextField("Sidecar URL", text: $secondBrainURL, prompt: Text(SecondBrainProvider.defaultBaseURL))
+                            .font(.system(.caption, design: .monospaced))
+                        if secondBrainURL != SecondBrainProvider.defaultBaseURL {
+                            Button("Reset") {
+                                secondBrainURL = SecondBrainProvider.defaultBaseURL
+                                appDelegate.refreshDestinations()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    status(.secondBrain)
+                    if appDelegate.router.pendingCount > 0 {
+                        LabeledContent("Retry queue") {
+                            Text("\(appDelegate.router.pendingCount) pending capture(s)")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    Button("Refresh & test connection") { appDelegate.refreshDestinations() }
+                    Text("Connects to a local Second Brain server (`/destinations` and `/capture-snippet`). Supports Inbox, multi-label `Tab` selection, `⌘T` kind cycling (`thought` / `thread` / `decision`), and automatic offline retry.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Marginalia") {
+                Toggle("Enable Marginalia", isOn: $marginaliaEnabled)
+                    .onChange(of: marginaliaEnabled) { _, enabled in
+                        ProviderID.marginalia.setEnabled(enabled)
+                        appDelegate.refreshDestinations()
+                    }
+                if marginaliaEnabled {
+                    HStack {
+                        TextField("Marginalia folder", text: $marginaliaPath, prompt: Text(MarginaliaProvider.defaultRepoPath))
+                            .font(.system(.caption, design: .monospaced))
+                        Button("Choose…") {
+                            if let picked = Self.chooseFolder(initialPath: marginaliaPath) {
+                                marginaliaPath = picked
+                                appDelegate.refreshDestinations()
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                    Toggle("Auto-ingest fetched articles into graph", isOn: $marginaliaAutoIngest)
+                    status(.marginalia)
+                    Button("Refresh wikis") { appDelegate.refreshDestinations() }
+                    Text("Reads wikis from `config/wikis.yaml` inside your Marginalia folder. Share a URL (plus an optional note) to fetch the article locally, save it to `raw/bookmarks/`, and ingest it into the graph.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("15Five") {
-                Toggle("1-on-1 agendas as destinations", isOn: $fifteenFiveEnabled)
-                    .onChange(of: fifteenFiveEnabled) { appDelegate.refreshDestinations() }
-                LabeledContent("Account") {
-                    if signingIn {
-                        ProgressView().controlSize(.small)
-                    } else if fifteenFiveAccount.isEmpty {
-                        Button("Sign in…") { signInToFifteenFive() }
-                    } else {
-                        HStack {
-                            Text(fifteenFiveAccount).foregroundStyle(.secondary)
-                            Button("Sign out") { signOutOfFifteenFive() }
+                Toggle("Enable 15Five", isOn: $fifteenFiveEnabled)
+                    .onChange(of: fifteenFiveEnabled) { _, enabled in
+                        ProviderID.fifteenFive.setEnabled(enabled)
+                        appDelegate.refreshDestinations()
+                    }
+                if fifteenFiveEnabled {
+                    LabeledContent("Account") {
+                        if signingIn {
+                            ProgressView().controlSize(.small)
+                        } else if fifteenFiveAccount.isEmpty {
+                            Button("Sign in…") { signInToFifteenFive() }
+                        } else {
+                            HStack {
+                                Text(fifteenFiveAccount).foregroundStyle(.secondary)
+                                Button("Sign out") { signOutOfFifteenFive() }
+                            }
                         }
                     }
+                    if let signInError {
+                        Text(signInError).font(.caption).foregroundStyle(.red)
+                    }
+                    status(.fifteenFive)
+                    Button("Refresh 1-on-1s") { appDelegate.refreshDestinations() }
+                    Text("Adds captures as talking points on your upcoming 1-on-1 agendas via 15Five MCP. Requires 15Five MCP Access and Updates enabled in Agents Hub > Integrations.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                if let signInError {
-                    Text(signInError).font(.caption).foregroundStyle(.red)
-                }
-                status(.fifteenFive)
-                Button("Refresh now") { appDelegate.refreshDestinations() }
-                Text("One row per person you have 1-on-1s with. Enter adds the capture as a talking point on your next 1-on-1 with them; the other person sees it. Needs 15Five MCP Access and Updates switched on in Agents Hub > Integrations.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
-            Section("Fallback URI template") {
-                Text("Used only when bearcli fails: the capture is parked in the Inbox via this Bear URL, with `{marker}` carrying the intended destination. Placeholders: {content} {time} {date} {datetime} {marker} — all URL-encoded.")
+            Section("Bear") {
+                Toggle("Enable Bear", isOn: $bearEnabled)
+                    .onChange(of: bearEnabled) { _, enabled in
+                        ProviderID.bear.setEnabled(enabled)
+                        appDelegate.refreshDestinations()
+                    }
+                if bearEnabled {
+                    HStack {
+                        TextField("bearcli path", text: $bearcliPath, prompt: Text(BearCLI.defaultPath))
+                            .font(.system(.caption, design: .monospaced))
+                        Button("Choose…") {
+                            if let picked = Self.chooseFile(initialPath: bearcliPath) {
+                                bearcliPath = picked
+                                appDelegate.refreshDestinations()
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                    TextField("Inbox note ID", text: $inboxNoteId, prompt: Text("Optional Bear note UUID"))
+                        .font(.system(.caption, design: .monospaced))
+                    DisclosureGroup("Fallback Bear URL template") {
+                        TextEditor(text: $uriTemplate)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(minHeight: 56)
+                        Button("Reset to default") {
+                            uriTemplate = DailyCapture.defaultTemplate
+                        }
+                        .controlSize(.small)
+                    }
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextEditor(text: $uriTemplate)
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(minHeight: 72)
-                Button("Reset to Default") {
-                    uriTemplate = DailyCapture.defaultTemplate
+                    status(.bear)
+                    Button("Refresh notes") { appDelegate.refreshDestinations() }
+                    Text("Requires Bear 2.8+ (`bearcli`). Discovers notes tagged `#project`, `#personal`, `#person`, `#list`, or `#agenda` and appends captures verbatim.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -124,7 +211,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 560, height: 640)
+        .frame(minWidth: 560, idealWidth: 560, maxWidth: 560, minHeight: 520, idealHeight: 680)
     }
 
     private func status(_ id: ProviderID) -> some View {
@@ -136,7 +223,7 @@ struct SettingsView: View {
                     Text("refreshed \(refreshed.formatted(date: .omitted, time: .standard))")
                         .foregroundStyle(.secondary)
                 } else if id.isEnabled {
-                    Text("not refreshed yet, showing cache")
+                    Text("not refreshed yet")
                         .foregroundStyle(.orange)
                 }
                 if let error = state.lastError {
@@ -160,6 +247,7 @@ struct SettingsView: View {
                 let whoami = try? await appDelegate.fifteenFive.callTool(name: "whoami", arguments: MCPJSON(value: [String: Any]()))
                 fifteenFiveAccount = Self.accountName(whoami?.value) ?? "Signed in"
                 fifteenFiveEnabled = true
+                ProviderID.fifteenFive.setEnabled(true)
                 appDelegate.refreshDestinations()
             } catch FifteenFive.AuthError.cancelled {
             } catch {
@@ -174,6 +262,7 @@ struct SettingsView: View {
             await appDelegate.fifteenFive.reset()
             fifteenFiveAccount = ""
             fifteenFiveEnabled = false
+            ProviderID.fifteenFive.setEnabled(false)
             appDelegate.refreshDestinations()
         }
     }
@@ -185,5 +274,41 @@ struct SettingsView: View {
             if let name = user[key] as? String, !name.isEmpty { return name }
         }
         return nil
+    }
+
+    private static func chooseFolder(initialPath: String) -> String? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        let expanded = (initialPath as NSString).expandingTildeInPath
+        if FileManager.default.fileExists(atPath: expanded) {
+            panel.directoryURL = URL(fileURLWithPath: expanded)
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return abbreviatingHome(url.path)
+    }
+
+    private static func chooseFile(initialPath: String) -> String? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        let expanded = (initialPath as NSString).expandingTildeInPath
+        let dir = (expanded as NSString).deletingLastPathComponent
+        if FileManager.default.fileExists(atPath: dir) {
+            panel.directoryURL = URL(fileURLWithPath: dir)
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return url.path
+    }
+
+    private static func abbreviatingHome(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") {
+            return "~" + path.dropFirst(home.count)
+        }
+        return path
     }
 }

@@ -15,16 +15,10 @@ struct LauncherView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             switch model.stage {
-            case .source:
-                sourceStage
-            case .loading:
-                statusRow("loading…")
             case .compose:
                 composeStage
             case .route:
                 routeStage
-            case .done:
-                statusRow(model.doneText)
             }
         }
         .frame(width: LauncherPanel.width, alignment: .leading)
@@ -41,9 +35,9 @@ struct LauncherView: View {
             onHeightChange(newHeight)
         }
         .onExitCommand { model.escape() }
-        .onAppear { focus = model.stage == .source ? .query : .compose }
+        .onAppear { focus = .compose }
         .onChange(of: model.stage) {
-            let target: Field? = [.source, .route].contains(model.stage) ? .query : .compose
+            let target: Field = model.stage == .route ? .query : .compose
             DispatchQueue.main.async { focus = target }
         }
     }
@@ -65,22 +59,13 @@ struct LauncherView: View {
                 .onKeyPress(phases: .down) { press in
                     handleComposeKey(press)
                 }
-            if let counter = model.counterText {
-                Text(counter)
-                    .font(theme.font(size: 12))
-                    .foregroundStyle(theme.dim)
-                    .padding(.top, 6)
+            if let badge = model.snippetKind.badgeLabel {
+                kindBadge(badge)
+                    .padding(.top, 5)
             }
         }
         .padding(.horizontal, 20)
-        .padding(.top, 18)
-        .padding(.bottom, model.mode == .triage ? 8 : 18)
-        .overlay(alignment: .bottomLeading) {
-            if model.mode == .triage {
-                hintRow.padding(.leading, 20).padding(.bottom, -8)
-            }
-        }
-        .padding(.bottom, model.mode == .triage ? 14 : 0)
+        .padding(.vertical, 18)
     }
 
     private func handleComposeKey(_ press: KeyPress) -> KeyPress.Result {
@@ -92,70 +77,82 @@ struct LauncherView: View {
             model.submitCompose()
             return .handled
         }
-        if model.mode == .triage {
-            if press.key == .tab {
-                model.skip()
-                return .handled
-            }
-            if isDiscardChord(press) {
-                model.discard()
-                return .handled
-            }
+        if isKindCycleChord(press) {
+            model.cycleKind()
+            return .handled
         }
         return .ignored
-    }
-
-    /// ⌘⌫ — matched on the raw characters too: the backspace key reports
-    /// 0x7F or 0x08 depending on the path, and missing it here lets the
-    /// system's "delete to start of line" binding eat the chord instead.
-    private func isDiscardChord(_ press: KeyPress) -> Bool {
-        guard press.modifiers.contains(.command) else { return false }
-        if press.key == .delete { return true }
-        return press.characters.contains("\u{7F}") || press.characters.contains("\u{08}")
-    }
-
-    // MARK: - Source stage
-
-    private var sourceStage: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            queryRow.padding(.top, 18)
-            pickerList
-        }
     }
 
     // MARK: - Route stage
 
     private var routeStage: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 12) {
-                Text(model.bannerText)
-                    .font(theme.font(size: 13))
-                    .foregroundStyle(theme.secondary)
-                    .lineLimit(model.mode == .triage ? 4 : 2)
-                Spacer(minLength: 8)
-                if let counter = model.counterText {
-                    Text(counter)
-                        .font(theme.font(size: 12))
-                        .foregroundStyle(theme.dim)
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-            .padding(.bottom, 10)
-
             queryRow
+                .padding(.top, 16)
             pickerList
         }
     }
 
+    private var inlineSelectedChips: some View {
+        let maxVisible = 3
+        let overflow = max(0, model.selectedDestinations.count - maxVisible)
+        let visible = Array(model.selectedDestinations.suffix(maxVisible))
+
+        return HStack(spacing: 6) {
+            if overflow > 0 {
+                Text("+\(overflow)")
+                    .font(theme.font(size: 12).weight(.semibold))
+                    .foregroundStyle(theme.secondary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(theme.accent.opacity(0.14))
+                    )
+            }
+            ForEach(visible) { dest in
+                let chip = theme.chip(for: dest.kind)
+                HStack(spacing: 5) {
+                    Text(dest.title)
+                        .font(theme.font(size: 13).weight(.medium))
+                        .foregroundStyle(chip.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text("×")
+                        .font(theme.font(size: 13).weight(.regular))
+                        .foregroundStyle(chip.text)
+                        .fixedSize()
+                }
+                .padding(.horizontal, 9)
+                .frame(maxWidth: 120, minHeight: 26, maxHeight: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [chip.fillTop, chip.fillBottom],
+                            startPoint: .top, endPoint: .bottom
+                        ))
+                )
+                .onTapGesture {
+                    model.removeSelected(dest)
+                }
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
     private var queryRow: some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .center, spacing: 8) {
+            if !model.selectedDestinations.isEmpty {
+                inlineSelectedChips
+            }
             TextField("", text: $model.query)
                 .textFieldStyle(.plain)
                 .font(theme.font(size: 22).weight(.light))
                 .foregroundStyle(theme.foreground)
                 .tint(theme.accent)
                 .focused($focus, equals: .query)
+                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
                 .placeholder(model.queryPlaceholder,
                              when: model.query.isEmpty,
                              theme: theme, size: 22)
@@ -170,10 +167,16 @@ struct LauncherView: View {
                 .onKeyPress(phases: .down) { press in
                     handleQueryKey(press)
                 }
+            if let badge = model.snippetKind.badgeLabel {
+                kindBadge(badge)
+                    .fixedSize()
+            }
             Text(String(format: "%.1fms", model.lastFilterMS))
                 .font(theme.font(size: 11))
                 .foregroundStyle(theme.dim)
+                .fixedSize()
         }
+        .frame(height: 30)
         .padding(.horizontal, 20)
         .padding(.bottom, 10)
     }
@@ -186,6 +189,7 @@ struct LauncherView: View {
             DestinationListView(
                 ranked: model.ranked,
                 selectionIndex: model.selectionIndex,
+                selectedIDs: model.selectedIDs,
                 theme: theme
             )
 
@@ -198,40 +202,51 @@ struct LauncherView: View {
 
     private func handleQueryKey(_ press: KeyPress) -> KeyPress.Result {
         if press.key == .return {
-            if model.stage == .source {
-                model.submitSource()
-            } else {
-                model.submitRoute()
-            }
+            model.submitRoute()
             return .handled
         }
-        if model.mode == .triage, model.stage == .route {
-            if press.key == .tab {
-                model.skip()
-                return .handled
-            }
-            if isDiscardChord(press) {
-                model.discard()
-                return .handled
-            }
+        if press.key == .tab {
+            model.toggleHighlightedSelection()
+            return .handled
+        }
+        if isKindCycleChord(press) {
+            model.cycleKind()
+            return .handled
+        }
+        if isBackspace(press), model.popLastSelection() {
+            return .handled
         }
         return .ignored
     }
 
+    private func isKindCycleChord(_ press: KeyPress) -> Bool {
+        press.modifiers.contains(.command)
+            && press.characters.lowercased() == "t"
+    }
+
+    private func isBackspace(_ press: KeyPress) -> Bool {
+        if press.key == .delete { return true }
+        return press.characters == "\u{7F}" || press.characters == "\u{08}"
+    }
+
     // MARK: - Shared bits
+
+    private func kindBadge(_ label: String) -> some View {
+        Text(label)
+            .font(theme.font(size: 11).weight(.semibold))
+            .foregroundStyle(model.snippetKind == .thread ? theme.accent : theme.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(theme.accent.opacity(model.snippetKind == .thread ? 0.16 : 0.08))
+            )
+    }
 
     private var hintRow: some View {
         Text(model.hintText)
             .font(theme.font(size: 11))
             .foregroundStyle(theme.dim)
-    }
-
-    private func statusRow(_ text: String) -> some View {
-        Text(text)
-            .font(theme.font(size: 16))
-            .foregroundStyle(theme.secondary)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 24)
     }
 }
 
@@ -246,6 +261,8 @@ private extension View {
                 Text(text)
                     .font(theme.font(size: size).weight(.light))
                     .foregroundStyle(theme.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .allowsHitTesting(false)
             }
         }

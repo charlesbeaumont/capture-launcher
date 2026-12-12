@@ -5,15 +5,19 @@ import SwiftUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: LauncherPanel?
+    let secondBrain = SecondBrainProvider()
+    let marginalia = MarginaliaProvider()
     let bear = BearCLI()
     let fifteenFive = NativeMCPClient(endpoint: FifteenFive.mcpEndpoint) { forceRefresh in
         try await FifteenFiveTokens.shared.accessToken(forceRefresh: forceRefresh)
     }
     private(set) lazy var store = DestinationStore(providers: [
-        BearProvider(bear: bear),
+        secondBrain,
+        marginalia,
         FifteenFiveProvider(mcp: fifteenFive),
+        BearProvider(bear: bear),
     ])
-    private(set) lazy var router = CaptureRouter(bear: bear, store: store)
+    private(set) lazy var router = CaptureRouter(secondBrain: secondBrain, bear: bear, store: store)
 
     nonisolated func applicationDidFinishLaunching(_ notification: Notification) {
         MainActor.assumeIsolated { configure() }
@@ -24,49 +28,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         store.loadCache()
         refreshDestinations()
-        Task { [bear] in
-            do {
-                NSLog("bearcli version: %@", try await bear.version())
-            } catch {
-                NSLog("bearcli unavailable: %@", String(describing: error))
-            }
-        }
 
         KeyboardShortcuts.onKeyUp(for: .toggleLauncher) { [weak self] in
-            self?.togglePanel(mode: .capture)
-        }
-        KeyboardShortcuts.onKeyUp(for: .triageInbox) { [weak self] in
-            self?.togglePanel(mode: .triage)
+            self?.togglePanel()
         }
 
         // Dev affordance for scripts/dev.sh and headless UI checks.
         if CommandLine.arguments.contains("--show-on-launch") {
-            showPanel(mode: .capture)
-        } else if CommandLine.arguments.contains("--triage-on-launch") {
-            showPanel(mode: .triage)
+            showPanel()
         }
     }
 
     func refreshDestinations() {
         store.refresh()
-    }
-
-    func togglePanel(mode: LauncherModel.Mode) {
-        if panel?.isVisible == true {
-            hidePanel()
-        } else {
-            showPanel(mode: mode)
+        if ProviderID.secondBrain.isEnabled {
+            router.drainPendingCaptures()
         }
     }
 
-    func showPanel(mode: LauncherModel.Mode) {
+    func togglePanel() {
+        if panel?.isVisible == true {
+            hidePanel()
+        } else {
+            showPanel()
+        }
+    }
+
+    func showPanel() {
         refreshDestinations() // off the hot path; picker renders from memory
         let panel = ensurePanel()
         let model = LauncherModel(
-            mode: mode,
             store: store,
             router: router,
-            bear: bear,
             onFinish: { [weak self] in
                 self?.hidePanel()
             }
@@ -80,8 +73,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.panel?.resize(toHeight: height)
             }
         ))
-        // Reset from the previous session's height (e.g. a triage session that
-        // ended at route-stage height) — a fresh panel used to get this free.
+        // Reset from the previous session's height so a route-stage height
+        // never leaks into the next show.
         panel.resize(toHeight: LauncherPanel.seedHeight)
         positionPanel(panel)
         // Activate BEFORE ordering front. Taking key without activating leaves
@@ -100,10 +93,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Alfred / Raycast model: activate on show, orderOut on hide, and let
         // AppKit's own app-switching machinery return the previous app.
         //
-        // Nothing hands focus back by force. showPanel activates us properly,
-        // so orderOut is a normal deactivation and AppKit restores the previous
-        // app as both active and key on its own.
-        //
         // Still FORBIDDEN in this path: makeFirstResponder(nil) before orderOut
         // (kills native key return, 100% reproducible) and
         // becomesKeyOnlyIfNeeded=true (makes key return flaky).
@@ -118,8 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel = created
         // NO resign-key observer, and hidesOnDeactivate stays false: the bar
         // persists when focus is lost. Only Esc, Enter and the hotkey hide it,
-        // all of which funnel through hidePanel(). Charles tried click-away
-        // dismissal on 2026-08-23 and wanted it gone the same day.
+        // all of which funnel through hidePanel().
         return created
     }
 

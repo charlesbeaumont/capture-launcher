@@ -2,7 +2,7 @@
 
 ## What this is
 
-Single-purpose macOS overlay launcher for Charles's Bear-based second brain. Press a global hotkey, a flat themed bar opens, type a thought, hit Enter — then a destination picker filters projects/people/personal areas as you type. Enter on the pinned Inbox row (or with nothing typed) sends the capture to the pinned Bear "Inbox" note; Enter on a destination files it **immediately**, verbatim, into that note. A second hotkey opens Process Inbox: pick the Inbox or a `#list` note, then Tinder-style triage of its items.
+Single-purpose macOS overlay launcher for Charles's local Based-backed **Second Brain** (`~/Workspace/second-brain`) and **Marginalia** (`~/Workspace/marginalia`), plus optional 15Five 1-on-1 talking points. Press a global hotkey, a flat themed bar opens, type a thought or paste a URL, hit Enter — then a destination picker filters Second Brain people/projects/personal/topics and Marginalia wikis as you type. Enter on the pinned Inbox row (or with nothing typed) sends the capture to Second Brain's Inbox (`unassigned: true`); `Tab` toggles multiple Second Brain labels before pressing Enter; `⌘T` cycles snippet kind (`thought` / `● thread` / `◆ decision`). Picking a Marginalia destination hands a shared URL off to Marginalia for local article extraction and graph ingestion.
 
 The point is **speed**: hotkey → bar → Enter → gone. Lives entirely as a menu-bar app. No history, no plugins, no main window, no Dock icon. The bar persists when focus is lost — only Esc / Enter / the hotkey itself hide it. Multi-line capture grows the bar downward up to 5 lines, then scrolls internally.
 
@@ -29,25 +29,24 @@ The point is **speed**: hotkey → bar → Enter → gone. Lives entirely as a m
 ```
 project.yml                 XcodeGen spec — single source of truth for the Xcode project
 Sources/
-  CaptureApp.swift          @main App + MenuBarExtra (Open/Process Inbox/Refresh) + Settings scene
-  AppDelegate.swift         .accessory policy, both hotkeys, panel lifecycle, --show-on-launch dev flag
-  LauncherPanel.swift       NSPanel subclass (non-activating, transparent, blur sibling, children clipped)
-  LauncherView.swift        Stage-driven SwiftUI view: compose / route / loading / done
-  LauncherModel.swift       @Observable stage machine (capture + triage modes, all transitions)
-  DestinationListView.swift Fixed-height scrollable viewport, TheyDo chips right-aligned, full-bleed accent selection
-  Theme.swift               Eleven Theme structs (Ember default), three text tiers, blur/opacity knobs, chip hues
-  BearCLI.swift             actor — Process wrapper for bearcli, CAS casEdit core
-  Destination.swift         Destination + Kind + IndexedDestination (precomputed normalization)
+  CaptureApp.swift          @main App + MenuBarExtra (Open/Refresh) + Settings scene
+  AppDelegate.swift         .accessory policy, global hotkey, panel lifecycle, --show-on-launch dev flag
+  LauncherPanel.swift       NSPanel subclass (non-activating, transparent, children clipped)
+  LauncherView.swift        Stage-driven SwiftUI view: compose / route (with multi-pick chips + ⌘T kind)
+  LauncherModel.swift       @Observable stage machine (capture + multi-pick + URL detection)
+  DestinationListView.swift Fixed-height scrollable viewport, TheyDo chips right-aligned, ✓ multi-pick indicator
+  Theme.swift               Twelve Theme structs (Ember default), three text tiers, TheyDo chip hues
+  BearCLI.swift             actor — legacy Process wrapper for bearcli (Bear disabled by default)
+  Destination.swift         Destination + Kind + SnippetKind + IndexedDestination (precomputed normalization)
   DestinationStore.swift    Merged list across providers, per-provider state + cache, MRU usage
-  Destinations/             DestinationProvider protocol; BearProvider; FifteenFive{Provider,Auth}; MCPClient
-  DestinationRanker.swift   Pure per-keystroke ranking (prefix > word-boundary > subsequence)
-  CaptureRouter.swift       All write orchestration + pure text transforms + routings.jsonl
-  InboxParser.swift         Inbox note → [TriageEntry] (oldest-first, marker/tag-line aware)
-  ListParser.swift          #list note → [TriageEntry] (top-level bullets + indented lines, note order)
+  PendingCaptureSpool.swift actor — never-lose local JSONL retry queue for Second Brain captures
+  Destinations/             DestinationProvider; SecondBrainProvider; MarginaliaProvider; FifteenFive*; BearProvider; MCPClient
+  DestinationRanker.swift   Pure per-keystroke ranking (prefix > kind > word-boundary > subsequence, URL wiki boost)
+  CaptureRouter.swift       All write orchestration + PendingCaptureSpool replay + routings.jsonl
   Notify.swift              Failure-only UserNotifications
-  DailyCapture.swift        FALLBACK x-callback path ({content}/{time}/{date}/{datetime}/{marker})
-  HotkeyName.swift          .toggleLauncher (⌃⌘Space) + .triageInbox (⌃⌘⇧Space)
-  SettingsView.swift        Theme, hotkeys, one section per destination (Bear, 15Five sign-in), fallback template
+  DailyCapture.swift        Legacy Bear x-callback fallback (only if BearProvider is enabled)
+  HotkeyName.swift          .toggleLauncher (⌃⌘Space)
+  SettingsView.swift        Theme, hotkey, one section per destination (Second Brain, Marginalia, 15Five, legacy Bear)
 Resources/
   AppIcon.icns
 scripts/
@@ -83,8 +82,8 @@ any bearcli failure ─▶ DailyCapture.send(text, marker:) → Inbox via x-call
 
 - Full build: `xcodegen generate && xcodebuild -project Capture.xcodeproj -scheme Capture -configuration Debug build`, or ⌘R in Xcode.
 - Launch with the panel already open (no hotkey needed): pass `--show-on-launch` or `--triage-on-launch` to the binary.
-- Pure logic (transforms, parser, ranker, destination discovery) can be smoke-tested by compiling the non-UI sources with a scratch `main.swift`:
-  `swiftc -enable-bare-slash-regex -target arm64-apple-macos26.0 Sources/{Notify,BearCLI,Destination,DestinationStore,DestinationRanker,InboxParser,ListParser,CaptureRouter,DailyCapture}.swift Sources/Destinations/*.swift /tmp/main.swift -o /tmp/t && /tmp/t`
+- Pure logic (providers, spool, ranker, router, model) can be smoke-tested by compiling the non-UI sources with a scratch `main.swift`:
+  `swiftc -enable-bare-slash-regex -target arm64-apple-macos26.0 Sources/{Notify,BearCLI,Destination,DestinationStore,DestinationRanker,PendingCaptureSpool,CaptureRouter,DailyCapture,LauncherModel}.swift Sources/Destinations/*.swift /tmp/main.swift -o /tmp/t && /tmp/t`
 - Behavior is otherwise verified by running the app against Bear.
 
 ## Hard constraints

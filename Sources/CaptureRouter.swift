@@ -1,18 +1,35 @@
 import Foundation
+import Observation
 
 /// Orchestrates all capture writes. Callers are synchronous and optimistic —
-/// the panel hides / triage advances immediately; every method runs its work
-/// in a fire-and-forget Task. Destinations are written by their provider; the
-/// Inbox stays Bear's. Invariant: a capture is NEVER lost — any failure
-/// degrades to the x-callback Inbox write with a marker plus a notification.
+/// the panel hides immediately; every method runs its work in a background Task.
+///
+/// Invariant: a capture is NEVER lost.
+/// - Second Brain writes spool to `PendingCaptureSpool` on error and replay
+///   automatically on reconnect (idempotent via `requestID`).
+/// - 15Five failures park into Second Brain Inbox (if enabled), Bear Inbox
+///   (if enabled), or `failed-captures.jsonl`.
+/// - Marginalia failures log the URL to `failed-wiki-urls.jsonl` + notify.
 @MainActor
+@Observable
 final class CaptureRouter {
+    private let secondBrain: SecondBrainProvider
     private let bear: BearCLI
     private let store: DestinationStore
+    let spool: PendingCaptureSpool
 
-    init(bear: BearCLI, store: DestinationStore) {
+    private(set) var pendingCount: Int = 0
+
+    init(
+        secondBrain: SecondBrainProvider,
+        bear: BearCLI,
+        store: DestinationStore,
+        spool: PendingCaptureSpool = PendingCaptureSpool()
+    ) {
+        self.secondBrain = secondBrain
         self.bear = bear
         self.store = store
+        self.spool = spool
     }
 
     private static let datetimeFormatter: DateFormatter = {
@@ -24,123 +41,160 @@ final class CaptureRouter {
 
     // MARK: - Public entry points (all optimistic)
 
-    /// Plain capture to the Inbox note, prepended under the H1 — same block
-    /// format the x-callback template produced.
-    func captureToInbox(text: String, timestamp: Date = Date()) {
+    /// Capture to Second Brain: empty `destinations` lands in Inbox
+    /// (`unassigned: true`); one or more destinations attach all labels in one
+    /// atomic snippet write.
+    func captureToSecondBrain(
+        text: String,
+        kind: SnippetKind = .thought,
+        destinations: [Destination] = [],
+        timestamp: Date = Date()
+    ) {
+        for dest in destinations where dest.kind != .inbox {
+            store.recordUsage(dest)
+        }
+        let requestID = UUID()
+        let capturedAtMs = Int64(timestamp.timeIntervalSince1970 * 1000)
+        let label = destinations.isEmpty
+            ? "Inbox"
+            : destinations.map(\.title).joined(separator: ", ")
+        let refs = destinations.compactMap { try? SecondBrainProvider.parseRef($0) }
+
+        Task {
+            do {
+                let res = try await secondBrain.capture(
+                    text: text,
+                    kind: kind,
+                    entityRefs: refs,
+                    capturedAtMs: capturedAtMs,
+                    requestID: requestID
+                )
+                Self.logRouting(
+                    source: "capture",
+                    text: text,
+                    destination: label,
+                    noteId: "secondBrain:snippet:\(res.id)"
+                )
+            } catch {
+                await spool.enqueue(PendingCaptureSpool.Entry(
+                    requestID: requestID,
+                    text: text,
+                    kind: kind,
+                    entityRefs: refs,
+                    capturedAtMs: capturedAtMs,
+                    targetDescription: label
+                ))
+                self.pendingCount = await spool.count()
+                Self.logRouting(source: "spooled", text: text, destination: label, noteId: nil)
+                Notify.failure("Second Brain unavailable — queued for automatic retry (\(label)). \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Plain capture to Bear's Inbox note (used when Second Brain is disabled
+    /// and Bear is enabled with an Inbox note id).
+    func captureToBearInbox(text: String, timestamp: Date = Date()) {
         let block = "**\(Self.datetimeFormatter.string(from: timestamp))**\n\(text)"
         let inboxId = DestinationStore.inboxNoteId
+        guard !inboxId.isEmpty else {
+            DailyCapture.send(text)
+            Self.logRouting(source: "capture", text: text, destination: "Inbox (Bear)", noteId: nil)
+            return
+        }
         Task {
             do {
                 try await bear.casEdit(noteId: inboxId) { content in
                     Self.prepending(block: block, to: content)
                 }
-                Self.logRouting(source: "capture", text: text, destination: "Inbox", noteId: inboxId)
+                Self.logRouting(source: "capture", text: text, destination: "Inbox (Bear)", noteId: inboxId)
             } catch {
-                // Fallback: the original x-callback path.
                 DailyCapture.send(text)
-                Notify.failure("Inbox write via bearcli failed — sent via Bear URL instead. \(error)")
+                Notify.failure("Bear Inbox write via bearcli failed — sent via Bear URL instead. \(error.localizedDescription)")
             }
         }
     }
 
-    /// Routed capture: lands verbatim in the destination note's section.
+    /// Routed capture to a non-Second-Brain provider (Marginalia, 15Five, Bear).
     func file(text: String, to destination: Destination, timestamp: Date = Date()) {
         store.recordUsage(destination)
         let datetime = Self.datetimeFormatter.string(from: timestamp)
-        Task {
-            await fileAndVerify(text: text, to: destination, datetime: datetime, source: "capture")
-        }
-    }
-
-    /// Triage decision: file the (possibly edited) text under its original
-    /// timestamp, then remove the entry from its source note. Picking the
-    /// source itself means "keep it there", so nothing moves.
-    func triageRoute(entry: TriageEntry, editedText: String, to destination: Destination, from source: Destination) {
-        guard destination.id != source.id else { return }
-        store.recordUsage(destination)
-        let datetime = entry.datetime ?? Self.datetimeFormatter.string(from: Date())
-        Task {
-            let filed = await fileAndVerify(
-                text: editedText,
-                to: destination,
-                datetime: datetime,
-                source: "triage"
-            )
-            guard filed else { return } // fallback already notified; entry stays put
-            await remove(entry, from: source)
-        }
-    }
-
-    /// Triage discard: remove the entry, file nothing.
-    func triageDiscard(entry: TriageEntry, from source: Destination) {
-        Task {
-            await remove(entry, from: source)
-            Self.logRouting(source: "discard", text: entry.body, destination: "-", noteId: Self.noteId(of: source))
-        }
-    }
-
-    /// The Inbox row carries no ref; its note id lives in Settings.
-    nonisolated static func noteId(of source: Destination) -> String {
-        source.ref ?? DestinationStore.inboxNoteId
-    }
-
-    // MARK: - Filing
-
-    @discardableResult
-    private func fileAndVerify(
-        text: String,
-        to destination: Destination,
-        datetime: String,
-        source: String
-    ) async -> Bool {
+        let requestID = UUID()
         let label = Self.markerLabel(destination)
-        guard let provider = store.provider(destination.provider), destination.provider.isEnabled else {
-            fallbackToInbox(text: text, destination: label,
-                            reason: "\(destination.provider.displayName) is switched off")
-            return false
-        }
-        do {
-            try await provider.file(text: text, datetime: datetime, to: destination, requestID: UUID())
-            Self.logRouting(source: source, text: text, destination: label, noteId: destination.ref)
-            return true
-        } catch {
-            fallbackToInbox(text: text, destination: label, reason: String(describing: error))
-            return false
+
+        Task {
+            guard let provider = store.provider(destination.provider), destination.provider.isEnabled else {
+                handleProviderFailure(
+                    text: text,
+                    destination: destination,
+                    label: label,
+                    reason: "\(destination.provider.displayName) is switched off"
+                )
+                return
+            }
+            do {
+                try await provider.file(text: text, datetime: datetime, to: destination, requestID: requestID)
+                Self.logRouting(source: "capture", text: text, destination: label, noteId: destination.id)
+            } catch {
+                handleProviderFailure(
+                    text: text,
+                    destination: destination,
+                    label: label,
+                    reason: error.localizedDescription
+                )
+            }
         }
     }
 
-    /// The title the `review-captures` skill routes by; non-Bear destinations
-    /// name their system so the parked capture says where it was going.
+    /// Replays any locally spooled Second Brain captures when the sidecar is up.
+    func drainPendingCaptures() {
+        Task {
+            _ = await spool.drain(using: secondBrain)
+            self.pendingCount = await spool.count()
+        }
+    }
+
+    // MARK: - Failure handling
+
+    private func handleProviderFailure(
+        text: String,
+        destination: Destination,
+        label: String,
+        reason: String
+    ) {
+        switch destination.provider {
+        case .marginalia:
+            Self.logFailedWikiCapture(text: text, wiki: destination.ref ?? destination.title, reason: reason)
+            Self.logRouting(source: "failed", text: text, destination: label, noteId: destination.id)
+            Notify.failure("Marginalia capture to \(destination.title) failed: \(reason)")
+        case .fifteenFive:
+            if ProviderID.secondBrain.isEnabled {
+                captureToSecondBrain(text: "\(text)\n\n→ \(label)", kind: .thought, destinations: [])
+                Notify.failure("Filing to \(label) failed — parked in Second Brain Inbox. \(reason)")
+            } else if ProviderID.bear.isEnabled {
+                DailyCapture.send(text, marker: label)
+                Self.logRouting(source: "fallback", text: text, destination: label, noteId: nil)
+                Notify.failure("Filing to \(label) failed — parked in Bear Inbox. \(reason)")
+            } else {
+                Self.logFailedCapture(text: text, destination: label, reason: reason)
+                Self.logRouting(source: "failed", text: text, destination: label, noteId: destination.id)
+                Notify.failure("Filing to \(label) failed (saved locally to failed-captures.jsonl). \(reason)")
+            }
+        case .bear:
+            DailyCapture.send(text, marker: destination.title)
+            Self.logRouting(source: "fallback", text: text, destination: label, noteId: nil)
+            Notify.failure("Filing to \(label) failed — parked via Bear URL. \(reason)")
+        case .secondBrain:
+            captureToSecondBrain(text: text, kind: .thought, destinations: [destination])
+        }
+    }
+
     nonisolated static func markerLabel(_ destination: Destination) -> String {
-        destination.provider == .bear
+        destination.provider == .secondBrain
             ? destination.title
             : "\(destination.title) (\(destination.provider.displayName))"
     }
 
-    private func remove(_ entry: TriageEntry, from source: Destination) async {
-        let isInbox = source.kind == .inbox
-        do {
-            try await bear.casEdit(noteId: Self.noteId(of: source)) { content in
-                isInbox
-                    ? Self.removingBlock(entry.exactBlock, from: content)
-                    : Self.removingLines(entry.exactBlock, from: content)
-            }
-        } catch {
-            Notify.failure("Could not remove the entry from \(source.title) — it may reappear in triage. \(error)")
-        }
-    }
-
-    private func fallbackToInbox(text: String, destination: String, reason: String) {
-        DailyCapture.send(text, marker: destination)
-        Notify.failure("Filing to \(destination) failed — capture parked in Inbox with a marker. \(reason)")
-        Self.logRouting(source: "fallback", text: text, destination: destination, noteId: nil)
-    }
-
-    // MARK: - Pure text transforms
-
-    /// Prepend a capture block directly under the note's H1 (or at the very
-    /// top when there is none), blank-line separated from what follows.
-    nonisolated static func prepending(block: String, to content: String) -> String {
+    nonisolated private static func prepending(block: String, to content: String) -> String {
         if content.hasPrefix("# "), let firstBreak = content.firstIndex(of: "\n") {
             let head = content[..<firstBreak]
             let rest = content[content.index(after: firstBreak)...]
@@ -149,53 +203,28 @@ final class CaptureRouter {
         return "\(block)\n\n\(content)"
     }
 
-    /// Exact-string block removal. nil = not found (idempotent no-op:
-    /// already removed by an earlier attempt or by hand).
-    nonisolated static func removingBlock(_ block: String, from content: String) -> String? {
-        for pattern in [block + "\n\n", block + "\n"] {
-            if let range = content.range(of: pattern) {
-                return collapseBlankRuns(content.replacingCharacters(in: range, with: ""))
-            }
-        }
-        if let range = content.range(of: block) {
-            return collapseBlankRuns(content.replacingCharacters(in: range, with: ""))
-        }
-        return nil
+    // MARK: - Logs
+
+    nonisolated private static var supportDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Capture", isDirectory: true)
     }
 
-    /// Removes whole lines only, so a list item never matches the start of a
-    /// longer one. List items sit one per line, so taking a blank-line
-    /// separator with them (as `removingBlock` does) would glue the last item
-    /// to the tag line. nil = not found.
-    nonisolated static func removingLines(_ block: String, from content: String) -> String? {
-        var search = content.startIndex..<content.endIndex
-        while let range = content.range(of: block, range: search) {
-            let atLineStart = range.lowerBound == content.startIndex
-                || content[content.index(before: range.lowerBound)] == "\n"
-            let atLineEnd = range.upperBound == content.endIndex || content[range.upperBound] == "\n"
-            if atLineStart && atLineEnd {
-                var removal = range
-                if range.upperBound < content.endIndex {
-                    removal = range.lowerBound..<content.index(after: range.upperBound)
-                } else if range.lowerBound > content.startIndex {
-                    removal = content.index(before: range.lowerBound)..<range.upperBound
-                }
-                return collapseBlankRuns(content.replacingCharacters(in: removal, with: ""))
-            }
-            search = range.upperBound..<content.endIndex
-        }
-        return nil
-    }
-
-    nonisolated private static func collapseBlankRuns(_ text: String) -> String {
-        text.replacing(/\n{3,}/, with: "\n\n")
-    }
-
-    // MARK: - Routing log
-
-    nonisolated private static var logURL: URL {
+    nonisolated private static var logDir: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Capture/routings.jsonl")
+            .appendingPathComponent("Library/Logs/Capture", isDirectory: true)
+    }
+
+    nonisolated private static var routingLogURL: URL {
+        logDir.appendingPathComponent("routings.jsonl")
+    }
+
+    nonisolated private static var failedWikiURL: URL {
+        supportDir.appendingPathComponent("failed-wiki-urls.jsonl")
+    }
+
+    nonisolated private static var failedCaptureURL: URL {
+        supportDir.appendingPathComponent("failed-captures.jsonl")
     }
 
     nonisolated static func logRouting(source: String, text: String, destination: String, noteId: String?) {
@@ -210,9 +239,40 @@ final class CaptureRouter {
             ts: ISO8601DateFormatter().string(from: Date()),
             source: source, text: text, destination: destination, noteId: noteId
         )
+        appendJSONLine(record, to: routingLogURL)
+    }
+
+    nonisolated private static func logFailedWikiCapture(text: String, wiki: String, reason: String) {
+        struct Record: Codable {
+            let ts: String
+            let wiki: String
+            let text: String
+            let reason: String
+        }
+        let record = Record(
+            ts: ISO8601DateFormatter().string(from: Date()),
+            wiki: wiki, text: text, reason: reason
+        )
+        appendJSONLine(record, to: failedWikiURL)
+    }
+
+    nonisolated private static func logFailedCapture(text: String, destination: String, reason: String) {
+        struct Record: Codable {
+            let ts: String
+            let destination: String
+            let text: String
+            let reason: String
+        }
+        let record = Record(
+            ts: ISO8601DateFormatter().string(from: Date()),
+            destination: destination, text: text, reason: reason
+        )
+        appendJSONLine(record, to: failedCaptureURL)
+    }
+
+    nonisolated private static func appendJSONLine<T: Encodable>(_ record: T, to url: URL) {
         guard var data = try? JSONEncoder().encode(record) else { return }
         data.append(Data("\n".utf8))
-        let url = logURL
         try? FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true
         )

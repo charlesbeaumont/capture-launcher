@@ -141,12 +141,30 @@ struct BearProvider: DestinationProvider {
                 if tagBlockStart == nil { continue } // trailing blank lines
                 break
             }
-            if InboxParser.isTagOnlyLine(line) {
+            if Self.isTagOnlyLine(line) {
                 tagBlockStart = start
             } else {
                 break
             }
         }
         return tagBlockStart
+    }
+
+    /// Matches Bear trailing tag lines such as `#project #work` or `#my multi word#`.
+    nonisolated private static func isTagOnlyLine(_ line: Substring) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, trimmed.hasPrefix("#") else { return false }
+        var rest = trimmed[...]
+        while !rest.isEmpty {
+            guard rest.first == "#" else { return false }
+            rest = rest.dropFirst()
+            if rest.isEmpty || rest.first == " " { return false }
+            if let space = rest.firstIndex(of: " ") {
+                rest = rest[space...].drop(while: { $0 == " " })
+            } else {
+                break
+            }
+        }
+        return true
     }
 }

@@ -21,7 +21,7 @@ enum DailyCapture {
     // bearcli (see CaptureRouter). {marker} carries the intended destination's
     // title on fallback-parked captures and is empty otherwise.
     static let defaultTemplate =
-        "bear://x-callback-url/add-text?id=E01000CB-BE7D-4FCB-8340-BBE23A4569B9&mode=prepend&open_note=no&show_window=no&text=**{datetime}**{marker}%0A{content}%0A"
+        "bear://x-callback-url/add-text?title=Inbox&mode=prepend&open_note=no&show_window=no&text=**{datetime}**{marker}%0A{content}%0A"
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()

@@ -6,17 +6,19 @@ struct RankedDestination: Identifiable, Sendable {
     var id: String { destination.id }
 }
 
-/// Pure per-keystroke ranking over the precomputed index. ~30 items,
+/// Pure per-keystroke ranking over the precomputed index. ~70 items,
 /// no allocation-heavy work — comfortably sub-millisecond.
 enum DestinationRanker {
     /// `pinned` is the Inbox row: it always occupies row 0 when the query is
-    /// empty, so ⏎⏎ means "straight to the Inbox" (capture) or "keep it
-    /// there" (triage).
+    /// empty, so ⏎⏎ means "straight to the Inbox". When `preferWiki` is true
+    /// (composed text contains a URL), LLM wiki rows get a boost on empty query
+    /// so they surface right below Inbox.
     static func rank(
         indexed: [IndexedDestination],
         query: String,
         usageIndex: [String: Int],
         pinned: Destination?,
+        preferWiki: Bool = false,
         now: Date = Date()
     ) -> [RankedDestination] {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
@@ -25,7 +27,9 @@ enum DestinationRanker {
             var top: [RankedDestination] = []
             top.reserveCapacity(indexed.count)
             for item in indexed {
-                let score = recencyScore(item.destination, now: now)
+                let wikiBoost = (preferWiki && item.destination.kind == .wiki) ? 40.0 : 0.0
+                let score = wikiBoost
+                    + recencyScore(item.destination, now: now)
                     + mruScore(item.destination, usageIndex)
                 top.append(RankedDestination(destination: item.destination, score: score))
             }
@@ -47,7 +51,9 @@ enum DestinationRanker {
         }
         for item in indexed {
             guard let quality = matchQuality(item, query: q) else { continue }
+            let wikiBoost = (preferWiki && item.destination.kind == .wiki) ? 5.0 : 0.0
             let score = quality
+                + wikiBoost
                 + recencyScore(item.destination, now: now)
                 + mruScore(item.destination, usageIndex)
             results.append(RankedDestination(destination: item.destination, score: score))
@@ -59,7 +65,7 @@ enum DestinationRanker {
 
     /// title-prefix 100 > exact kind 90 > word-boundary prefix 80 > kind prefix 70
     /// > fuzzy subsequence 40 + compactness. Exact kind beats kind prefix so
-    /// `person` lists people before personal notes.
+    /// `person` lists people before personal projects.
     static func matchQuality(_ item: IndexedDestination, query: String) -> Double? {
         if item.normalizedTitle.hasPrefix(query) { return 100 }
         if item.normalizedKind == query { return 90 }

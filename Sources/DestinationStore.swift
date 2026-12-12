@@ -9,7 +9,7 @@ import Observation
 @Observable
 final class DestinationStore {
     nonisolated static let inboxNoteIdKey = "inboxNoteID"
-    nonisolated static let defaultInboxNoteId = "E01000CB-BE7D-4FCB-8340-BBE23A4569B9"
+    nonisolated static let defaultInboxNoteId = ""
 
     struct ProviderState {
         var destinations: [Destination] = []
@@ -35,6 +35,10 @@ final class DestinationStore {
         let stored = UserDefaults.standard.string(forKey: inboxNoteIdKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return stored.isEmpty ? defaultInboxNoteId : stored
+    }
+
+    var hasEnabledProvider: Bool {
+        providers.contains { $0.id.isEnabled }
     }
 
     func provider(_ id: ProviderID) -> (any DestinationProvider)? {
@@ -100,8 +104,13 @@ final class DestinationStore {
     // MARK: - Refresh
 
     func refresh() {
-        for provider in providers where provider.id.isEnabled {
-            refresh(provider)
+        for provider in providers {
+            if provider.id.isEnabled {
+                refresh(provider)
+            } else {
+                states[provider.id]?.lastError = nil
+                states[provider.id]?.refreshing = false
+            }
         }
         merge() // drops rows of providers switched off since the last refresh
     }
