@@ -32,7 +32,7 @@
   - **Marginalia:** Reads isolated wikis dynamically from `config/wikis.yaml`; pasting a URL (with an optional note) floats Marginalia wikis to the top and hands off to `scripts/capture_url.py` for local article extraction, graph ingestion, and QMD refresh.
   - **15Five:** Adds talking points to your upcoming 1-on-1 agendas via 15Five's MCP server (OAuth PKCE stored in macOS Keychain).
   - **Bear:** Optional `bearcli` integration for notes tagged `#project`, `#personal`, `#person`, `#list`, or `#agenda`.
-- **15 shared colour schemes:** Synced verbatim with Second Brain (`Ember Dark/Light`, `Washi Bengara`, `Kyoto Matcha`, `Kanagawa Wave/Lotus`, `Catppuccin Latte/Mocha`, `Things Paper`, `Claude Warm`, `Rosé Pine Dawn/Moon`, `Linear Dark`, `Tokyo Night`, `Nord Soft`) plus Follow System light/dark pairing.
+- **Shared colour themes:** The same three families as Second Brain (`Matcha`, `Washi`, `Nami`), each in light and dark, plus Follow System light/dark pairing.
 - **Never loses a capture:** Second Brain failures spool to `~/Library/Application Support/Capture/pending-captures.jsonl` and replay idempotently on reconnect (`requestId` deduplication); 15Five failures park in Inbox; Marginalia failures log to `failed-wiki-urls.jsonl` with failure notifications.
 - **Native macOS menu-bar app:** Non-activating `NSPanel`, no Dock icon, no background daemons, custom Kon-on-Shironeri woodblock app & template menu-bar icon.
 
@@ -53,7 +53,7 @@ Sources/
   DestinationRanker.swift    Pure sub-millisecond fuzzy + kind + recency + MRU ranker
   CaptureRouter.swift        Optimistic write orchestration & failure fallbacks
   PendingCaptureSpool.swift  Local JSONL retry queue for offline Second Brain captures
-  Theme.swift                15 colour schemes synced with Second Brain
+  Theme.swift                Three light/dark theme families synced with Second Brain
   SettingsView.swift         Per-destination toggles, folder/file pickers, and themes
   Destinations/              SecondBrainProvider, MarginaliaProvider, FifteenFive*, BearProvider
 Resources/              AppIcon-1024.png, AppIcon.icns, TrayIcon.png

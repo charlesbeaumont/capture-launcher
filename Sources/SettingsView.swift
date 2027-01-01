@@ -5,10 +5,10 @@ import SwiftUI
 struct SettingsView: View {
     let appDelegate: AppDelegate
 
-    @AppStorage(Theme.storageKey) private var themeName = Theme.emberDark.name
+    @AppStorage(Theme.storageKey) private var themeName = ""
     @AppStorage(Theme.followSystemKey) private var followsSystem = false
-    @AppStorage(Theme.lightThemeKey) private var lightThemeName = Theme.emberLight.name
-    @AppStorage(Theme.darkThemeKey) private var darkThemeName = Theme.emberDark.name
+    @AppStorage(Theme.lightThemeKey) private var lightThemeName = ""
+    @AppStorage(Theme.darkThemeKey) private var darkThemeName = ""
 
     @State private var secondBrainEnabled = ProviderID.secondBrain.isEnabled
     @AppStorage(SecondBrainProvider.baseURLKey) private var secondBrainURL = SecondBrainProvider.defaultBaseURL
@@ -31,27 +31,29 @@ struct SettingsView: View {
     @State private var launchAtLogin = LaunchAtLogin.isEnabled
     @State private var launchError: String?
 
+    /// Reads through `Theme.named`, so a theme name saved by an earlier version
+    /// shows as the theme it now resolves to. `dark` limits the list to one appearance.
+    private func themePicker(_ title: String, saved: Binding<String>, dark: Bool?) -> some View {
+        let selection = Binding(
+            get: { (dark.map { Theme.named(saved.wrappedValue, dark: $0) } ?? Theme.named(saved.wrappedValue)).name },
+            set: { saved.wrappedValue = $0 }
+        )
+        return Picker(title, selection: selection) {
+            ForEach(Theme.all.filter { dark == nil || $0.isDark == dark }) { theme in
+                Text(theme.name).tag(theme.name)
+            }
+        }
+    }
+
     var body: some View {
         Form {
             Section("Appearance") {
                 Toggle("Match system light/dark", isOn: $followsSystem)
                 if followsSystem {
-                    Picker("Light theme", selection: $lightThemeName) {
-                        ForEach(Theme.all) { theme in
-                            Text(theme.name).tag(theme.name)
-                        }
-                    }
-                    Picker("Dark theme", selection: $darkThemeName) {
-                        ForEach(Theme.all) { theme in
-                            Text(theme.name).tag(theme.name)
-                        }
-                    }
+                    themePicker("Light theme", saved: $lightThemeName, dark: false)
+                    themePicker("Dark theme", saved: $darkThemeName, dark: true)
                 } else {
-                    Picker("Theme", selection: $themeName) {
-                        ForEach(Theme.all) { theme in
-                            Text(theme.name).tag(theme.name)
-                        }
-                    }
+                    themePicker("Theme", saved: $themeName, dark: nil)
                 }
             }
 
